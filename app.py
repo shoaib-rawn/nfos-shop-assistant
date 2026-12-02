@@ -10,9 +10,11 @@ except ImportError:
 
 import os, re, json, time, difflib
 from datetime import datetime
+from io import BytesIO
 
 import pandas as pd
 import streamlit as st
+from PIL import Image, ImageDraw, ImageFont
 
 st.set_page_config(page_title="NFOS Smart Shop Assistant", page_icon="🛒", layout="wide")
 
@@ -235,7 +237,8 @@ def lookup_product(query):
     if size and not _has_size(hits, size):
         want, base = size
         lines.append(f"NOTE: there is no single {want:,} {base} bottle. To bill this amount, pass it to "
-                     f"Calculate Bill as text, e.g. '{query.strip()}'. It builds the amount from the bottles above.")
+                     f"Calculate Bill or Save Receipt as text, e.g. '{query.strip()}'. "
+                     "It builds the amount from the bottles above.")
     return "\n".join(lines)
 
 def calculate_bill(items):
@@ -323,15 +326,17 @@ BACKSTORY = (
     "You are a careful shop assistant at Nature's Fresh Organic Store (NFOS) in Islamabad, a shop of "
     "cold-pressed oils, herbs, spices, dry fruits and kitchen items. You follow these rules strictly:\n"
     "1. Never invent a product, price or total. Every number you write must come from a tool result.\n"
-    "2. For any bill: first use Lookup Product to get each product_id, then ALWAYS use Calculate Bill "
-    "for the items that exist, even if some items were NOT FOUND or OUT OF STOCK. "
+    "2. For any bill use Calculate Bill, or Save Receipt if the customer wants a receipt. You may pass items "
+    "as text with name, size and quantity (for example 'coconut oil 250ml x2'); use Lookup Product first only "
+    "when a name is unclear. Use these tools even if some items are NOT FOUND or OUT OF STOCK. "
     "Never multiply or add numbers yourself.\n"
     "3. If a tool returns NOT FOUND, OUT OF STOCK or PROBLEM, tell the customer clearly and do not guess.\n"
     "4. If a name matches several different products, show the options and ask which one they want. "
     "If the customer asks for an amount that is not a bottle size (for example 2 litre), do NOT ask: pass "
-    "that amount as text to Calculate Bill (for example 'coconut oil 2 litre'); it builds it from real "
-    "bottles. Then tell the customer which bottles were used.\n"
-    "5. Use Save Receipt only when the customer asks for a receipt or to confirm an order.\n"
+    "that amount as text (for example 'coconut oil 2 litre'); the tool builds it from real bottles. "
+    "Then tell the customer which bottles were used.\n"
+    "5. If the customer asks for a receipt, call Save Receipt directly: it calculates the bill itself, so do "
+    "not call Calculate Bill first. Never save a receipt unless the customer asks for one or confirms an order.\n"
     "6. Use Compare Sizes when the customer asks which size is cheaper or better value.\n"
     "7. Use Read Shop Policy for price validity, grinding, contact, location, delivery, returns or payment. "
     "If a policy line says SAMPLE, tell the customer to confirm it with the shop.\n"
@@ -354,7 +359,7 @@ def build_agent(log, state):
         """Look up products in the NFOS rate list (built from the shop's PDF) by English name, Urdu name
         or product_id. Include the size if the customer gave one, e.g. 'coconut oil 250ml'.
         Returns 'product_id | name size | price' or OUT OF STOCK. Use it for price or availability
-        questions and to get the exact product_id before billing. The only argument is 'query'."""
+        questions, or when a product name is unclear. The only argument is 'query'."""
         result = lookup_product(query)
         if result.startswith("NOT FOUND"):
             result += " Do not search again with another spelling; tell the customer it is not available."
@@ -362,17 +367,17 @@ def build_agent(log, state):
 
     @tool("Calculate Bill")
     def tool_calculate_bill(items: str) -> str:
-        """Calculate the exact bill in Python. items = comma-separated product_ids with quantities,
-        e.g. 'COCONUT-OIL-250-ML x2, CASTOR-OIL-250-ML x1'. For an amount with no single bottle, write the
-        amount as text, e.g. 'coconut oil 2 litre'; the tool builds it from real bottles. Always use this
+        """Calculate the exact bill in Python. items = comma-separated product_ids or names with size and
+        quantity, e.g. 'coconut oil 250ml x2, CASTOR-OIL-250-ML x1'. For an amount with no single bottle,
+        write the amount, e.g. 'coconut oil 2 litre'; the tool builds it from real bottles. Always use this
         for any total; never add or multiply numbers yourself. It reports NOTE and PROBLEM lines."""
         return _log("Calculate Bill", items, calculate_bill(items))
 
     @tool("Save Receipt")
     def tool_save_receipt(items: str, customer_name: str = "Walk-in Customer") -> str:
-        """Save a receipt file for an order. Use ONLY when the customer asks for a receipt or to place
-        or confirm an order. items uses the same format as Calculate Bill. Returns the file path
-        and the receipt text."""
+        """Save a receipt file for an order. It calculates the bill itself, so you do not need Calculate
+        Bill first. Use ONLY when the customer asks for a receipt or to place or confirm an order.
+        items uses the same format as Calculate Bill. Returns the file path and the receipt text."""
         return _log("Save Receipt", f"{items} | {customer_name}", save_receipt(items, customer_name))
 
     @tool("Read Shop Policy")
@@ -410,7 +415,7 @@ def build_agent(log, state):
         tools=[tool_lookup_product, tool_calculate_bill, tool_save_receipt,
                tool_read_shop_policy, tool_search_market_price, tool_compare_sizes],
         llm=LLM(model=MODEL, temperature=0.2),
-        max_iter=8, max_rpm=2, allow_delegation=False, memory=False, verbose=False,
+        max_iter=8, max_rpm=3, allow_delegation=False, memory=False, verbose=False,
     )
 
 AMOUNT = re.compile(r"(?:Rs\.?|PKR)\s*(\d[\d,]*)|(\d[\d,]*)\s*(?:rupees|PKR)", re.IGNORECASE)
@@ -424,8 +429,8 @@ def make_number_guardrail(log):
         missing = sorted(found - allowed)
         if missing:
             return (False, f"These amounts are not in any tool result: {', '.join(missing)}. "
-                           "Use Calculate Bill for every total (even if some items were NOT FOUND), "
-                           "do not add delivery yourself, and copy numbers exactly.")
+                           "Use Calculate Bill or Save Receipt for every total (even if some items were "
+                           "NOT FOUND), do not add delivery yourself, and copy numbers exactly.")
         return (True, output.raw)
     return check
 
@@ -446,9 +451,9 @@ def ask(request, attempts=3):
             description=(f"Customer request: {request}\n\n"
                          "Decide which tools you need, use them, and then reply to the customer."),
             expected_output=("A short, clear reply in the customer's language. For a bill, list each item line "
-                             "exactly as Calculate Bill returned it, then the total. Every price and total is "
-                             "copied exactly from a tool result. Mention any problems, and include the "
-                             "receipt file path if a receipt was saved."),
+                             "exactly as Calculate Bill or Save Receipt returned it, then the total. Every price "
+                             "and total is copied exactly from a tool result. Mention any problems, and include "
+                             "the receipt file path if a receipt was saved."),
             agent=agent,
             guardrail=make_number_guardrail(log),
             guardrail_max_retries=2,
@@ -463,7 +468,45 @@ def ask(request, attempts=3):
                 continue
             raise
 
-# 6) User interface
+# 6) Receipt as an image: pure Python (Pillow), no AI and no extra cost
+FONT_PATHS = ["/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+              "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf"]
+
+@st.cache_resource
+def receipt_font(size=18):
+    for path in FONT_PATHS:
+        if os.path.exists(path):
+            return ImageFont.truetype(path, size)       # monospace keeps the columns straight
+    return ImageFont.load_default()
+
+@st.cache_data
+def receipt_png(text):
+    """Draw the receipt text on a white image and return PNG bytes."""
+    font = receipt_font()
+    lines = text.splitlines()
+    left, top, line_h = 30, 30, 26
+    try:
+        width = max(int(font.getlength(line)) for line in lines)
+    except Exception:
+        width = 11 * max(len(line) for line in lines)
+    img = Image.new("RGB", (width + 2 * left, top * 2 + line_h * len(lines)), "white")
+    draw = ImageDraw.Draw(img)
+    for i, line in enumerate(lines):
+        draw.text((left, top + i * line_h), line, fill="black", font=font)
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+def show_receipt(text, name, key_prefix):
+    png = receipt_png(text)
+    with st.expander("Receipt preview", expanded=True):
+        st.image(png)
+    col1, col2 = st.columns(2)
+    col1.download_button("Download receipt (PNG)", png, file_name=name.replace(".txt", ".png"),
+                         mime="image/png", key=f"{key_prefix}-png-{name}")
+    col2.download_button("Download receipt (TXT)", text, file_name=name, key=f"{key_prefix}-txt-{name}")
+
+# 7) User interface
 with st.sidebar:
     st.header("NFOS Smart Shop Assistant")
     st.caption("One AI agent with 6 tools. Prices come from the shop's December 2026 rate list; "
@@ -498,8 +541,7 @@ for m in st.session_state.messages:
         if m.get("tools"):
             st.caption("Tools used: " + " -> ".join(m["tools"]))
         if m.get("receipt"):
-            st.download_button("Download receipt", m["receipt"], file_name=m["receipt_name"],
-                               key="old-" + m["receipt_name"])
+            show_receipt(m["receipt"], m["receipt_name"], key_prefix="old")
 
 question = st.chat_input("Ask the shop assistant...") or st.session_state.pop("pending", None)
 if question:
@@ -535,6 +577,6 @@ if question:
                 first_line, _, receipt = c["output"].partition("\n")
                 receipt_name = os.path.basename(first_line.replace("Receipt saved to", "").strip())
         if receipt:
-            st.download_button("Download receipt", receipt, file_name=receipt_name, key="new-" + receipt_name)
+            show_receipt(receipt, receipt_name, key_prefix="new")
     st.session_state.messages.append({"role": "assistant", "content": answer, "tools": tools_used,
                                       "receipt": receipt, "receipt_name": receipt_name})
