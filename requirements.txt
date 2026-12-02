@@ -1,0 +1,4 @@
+crewai[tools,litellm]
+pandas
+streamlit
+pysqlite3-binary
