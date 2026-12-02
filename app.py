@@ -34,11 +34,14 @@ MODEL = "groq/openai/gpt-oss-120b"
 RATE_LIST_FILE, POLICY_FILE, ISSUES_FILE = "rate_list.csv", "shop_policy.txt", "data_issues.txt"
 RECEIPT_DIR = "receipts"
 MAX_QTY, SEARCH_LIMIT = 50, 2
+MAX_PACK = 20000                            # biggest amount built from bottles: 20 L or 20 kg
 MAX_QUESTIONS, MAX_CHARS = 10, 300
-STOP_WORDS = {"oil", "tel", "ml", "the", "and", "for", "ka", "ki", "ke"}
+STOP_WORDS = {"oil", "tel", "ml", "the", "and", "for", "ka", "ki", "ke", "litre", "liter", "litter",
+              "ltr", "kg", "gram", "grams", "bottle", "bottles"}
 EXAMPLES = [
     "Nariyal tel 250ml ka rate kya hai? Aur kya herbal shampoo available hai?",
     "Mujhe 2 coconut oil 250ml aur 1 castor oil 250ml chahiye. Mera naam Ali hai. Total batao aur receipt bana do.",
+    "I want 2 litre coconut oil. Please make a receipt, my name is Ch Sahib.",
     "Sesame oil ka kaunsa size sab se sasta parta hai? Bari bottle lun ya chhoti?",
     "Is your Coconut Oil 250ml cheaper than other shops online?",
     "Mujhe 3 sesame oil 250ml aur 1 herbal shampoo chahiye, delivery shehar se bahar hogi. Total kitna banega?",
@@ -57,35 +60,57 @@ def load_rate_list():
 
 df = load_rate_list()
 SEARCH_TEXT = (df["product_id"] + " " + df["name"] + " " + df["aliases"]).str.lower()
-QUERY_SIZE = re.compile(r"(\d+)\s*(ml|ltr|litre|liter|l|kg|g)\b", re.I)
-UNIT_TO_BASE = {"ml": (1, "ml"), "l": (1000, "ml"), "ltr": (1000, "ml"), "litre": (1000, "ml"),
-                "liter": (1000, "ml"), "g": (1, "g"), "kg": (1000, "g")}
+# a size in the customer's words: 250ml, 2 litre, 2litter, 1.5 ltr, 1kg, 500gm
+QUERY_SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*(ml|ltrs?|lit+(?:er|re)s?|lt|l|kgs?|kilos?|grams?|gms?|g)\b", re.I)
 
-# 4) Plain Python tool logic (same as the notebook)
+# 4) Plain Python tool logic
 def _label(r):
     return f"{r['name']} {r['size']}".strip()
 
+def _unit_base(unit):
+    u = unit.lower()
+    if u == "ml":
+        return 1, "ml"
+    if u.startswith("l"):
+        return 1000, "ml"                   # l, lt, ltr, litre, liter, litter
+    if u.startswith("k"):
+        return 1000, "g"                    # kg, kgs, kilo
+    return 1, "g"                           # g, gm, gram
+
+def _size_in_query(text):
+    """'coconut oil 2 litre' -> (2000, 'ml'); no size -> None"""
+    m = QUERY_SIZE.search(text)
+    if not m:
+        return None
+    factor, base = _unit_base(m.group(2))
+    return int(round(float(m.group(1)) * factor)), base
+
+def _has_size(hits, size):
+    want, base = size
+    return bool(((hits["base_qty"] == want) & (hits["base_unit"] == base)).any())
+
 def _find_rows(query):
+    """Find products by id, name or alias: full phrase, then single words, then spelling fix."""
     q = query.strip().lower()
     if not q:
         return df.iloc[0:0]
     hits = df[SEARCH_TEXT.str.contains(q, regex=False)]
-    if hits.empty:
-        words = [w for w in q.replace(",", " ").split() if len(w) >= 3 and w not in STOP_WORDS]
+    words = [w for w in re.split(r"[\s,]+", q)
+             if len(w) >= 3 and w not in STOP_WORDS and not QUERY_SIZE.fullmatch(w)]
+    if hits.empty and words:
         hits = df[SEARCH_TEXT.apply(lambda t: any(w in t for w in words))]
-    if hits.empty:
+    if hits.empty and words:
         vocab = {w: i for i, t in SEARCH_TEXT.items() for w in t.replace(",", " ").split()}
-        close = difflib.get_close_matches(q.split()[0], list(vocab), n=1, cutoff=0.75)
+        close = difflib.get_close_matches(words[0], list(vocab), n=1, cutoff=0.75)
         if close:
             hits = df.loc[[vocab[close[0]]]]
     return hits
 
 def _narrow_by_size(hits, query):
-    m = QUERY_SIZE.search(query)
-    if not m or hits.empty:
+    size = _size_in_query(query)
+    if not size or hits.empty:
         return hits
-    factor, base = UNIT_TO_BASE[m.group(2).lower()]
-    want = int(m.group(1)) * factor
+    want, base = size
     same = hits[(hits["base_qty"] == want) & (hits["base_unit"] == base)]
     return same if not same.empty else hits
 
@@ -93,30 +118,86 @@ def _search(query):
     return _narrow_by_size(_find_rows(query), query)
 
 def _parse_items(items):
+    """'COCONUT-OIL-250-ML x2, castor oil 250ml, 3 sesame oil 1 litre' -> [(text, qty), ...]"""
     parsed = []
     for part in items.split(","):
         part = part.strip()
         if not part:
             continue
-        m = re.match(r"^(.*?)\s*[xX×*]\s*(\d+)$", part)
+        m = re.match(r"^(.*?)\s*[xX×*]\s*(\d+)$", part)          # "COCONUT-OIL-250-ML x2"
         if m:
             parsed.append((m.group(1).strip(), int(m.group(2))))
             continue
-        m = re.match(r"^(\d+)\s+(.*)$", part)
-        if m:
+        m = re.match(r"^(\d+)\s+(.*)$", part)                    # "3 sesame oil", but not "2 litre ..."
+        if m and not QUERY_SIZE.match(part):
             parsed.append((m.group(2).strip(), int(m.group(1))))
             continue
         parsed.append((part, 1))
     return parsed
 
+def _best_pack(hits, want, base):
+    """Cheapest mix of real bottle sizes that adds up exactly to `want`; fewer bottles if prices tie."""
+    options = hits[hits["in_stock"] & hits["price_pkr"].notna() & hits["base_qty"].notna()
+                   & (hits["base_unit"] == base)]
+    names = list(dict.fromkeys(options["name"]))
+    if not names:
+        return None, "no bottle sizes with prices for this product"
+    if len(names) > 1:
+        return None, f"matches several products ({', '.join(names[:4])}); ask which one"
+    if want > MAX_PACK:
+        return None, f"amount too large; the most we can build is {MAX_PACK:,} {base}"
+    sizes = [(int(r["base_qty"]), int(r["price_pkr"]), r) for _, r in options.iterrows()]
+    INF = float("inf")
+    best = [(INF, INF)] * (want + 1)                             # (total price, number of bottles)
+    pick = [None] * (want + 1)
+    best[0] = (0, 0)
+    for amount in range(1, want + 1):
+        for i, (q, p, _) in enumerate(sizes):
+            if q <= amount and best[amount - q][0] < INF:
+                cand = (best[amount - q][0] + p, best[amount - q][1] + 1)
+                if cand < best[amount]:
+                    best[amount], pick[amount] = cand, i
+    if best[want][0] == INF:
+        return None, f"cannot make exactly {want:,} {base} from the available sizes"
+    counts, amount = {}, want
+    while amount > 0:
+        i = pick[amount]
+        counts[i] = counts.get(i, 0) + 1
+        amount -= sizes[i][0]
+    pack = sorted(((sizes[i][2], n) for i, n in counts.items()), key=lambda x: -x[0]["base_qty"])
+    return pack, None
+
 def _compute_bill(items):
-    lines, problems, total = [], [], 0
+    """The ONLY place where money is calculated. Returns (lines, total, problems, notes)."""
+    lines, problems, notes = [], [], []
+
+    def add_line(r, n):
+        price = int(r["price_pkr"])
+        lines.append((r["product_id"], _label(r), n, price, price * n))
+
     for text, qty in _parse_items(items):
         if not 1 <= qty <= MAX_QTY:
             problems.append(f"'{text}': quantity {qty} must be between 1 and {MAX_QTY}")
             continue
         exact = df[df["product_id"].str.upper() == text.upper()]
-        rows = exact if not exact.empty else _search(text)
+        if not exact.empty:
+            rows = exact
+        else:
+            hits = _find_rows(text)
+            size = _size_in_query(text)
+            if size and not hits.empty and not _has_size(hits, size):
+                # the customer asked for an amount (e.g. 2 litre) with no single bottle: build it in Python
+                pack, problem = _best_pack(hits, *size)
+                if problem:
+                    problems.append(f"'{text}': {problem}")
+                    continue
+                for r, n in pack:
+                    add_line(r, n * qty)
+                notes.append(f"'{text}' has no single bottle, so it is made from "
+                             + " + ".join(f"{n * qty} x {r['size']}" for r, n in pack)
+                             + " (cheapest mix, fewest bottles)")
+                continue
+            rows = _narrow_by_size(hits, text)
         if rows.empty:
             problems.append(f"'{text}': not in the rate list")
             continue
@@ -128,28 +209,33 @@ def _compute_bill(items):
         if not r["in_stock"] or pd.isna(r["price_pkr"]):
             problems.append(f"'{text}': {_label(r)} is OUT OF STOCK")
             continue
-        price = int(r["price_pkr"])
-        amount = price * qty
-        total += amount
-        lines.append((r["product_id"], _label(r), qty, price, amount))
-    return lines, total, problems
+        add_line(r, qty)
+    total = sum(line[4] for line in lines)
+    return lines, total, problems, notes
 
-def _format_bill(lines, total, problems):
+def _format_bill(lines, total, problems, notes=()):
     out = [f"{label} x{qty} @ Rs {price:,} = Rs {amount:,}" for _, label, qty, price, amount in lines]
     out.append(f"TOTAL: Rs {total:,}" if lines else "TOTAL: Rs 0 (no valid items)")
+    out += [f"NOTE: {n}" for n in notes]
     out += [f"PROBLEM: {p}" for p in problems]
     return "\n".join(out)
 
 def lookup_product(query):
-    hits = _search(query)
+    hits = _find_rows(query)
     if hits.empty:
         return f"NOT FOUND: '{query}' is not in the NFOS rate list."
+    shown = _narrow_by_size(hits, query)
     lines = []
-    for _, r in hits.head(8).iterrows():
+    for _, r in shown.head(8).iterrows():
         price = f"Rs {int(r['price_pkr']):,}" if r["in_stock"] and pd.notna(r["price_pkr"]) else "OUT OF STOCK"
         lines.append(f"{r['product_id']} | {_label(r)} | {price}")
-    if len(hits) > 8:
-        lines.append(f"(showing 8 of {len(hits)}; add the size to narrow it, e.g. '250ml')")
+    if len(shown) > 8:
+        lines.append(f"(showing 8 of {len(shown)}; add the size to narrow it, e.g. '250ml')")
+    size = _size_in_query(query)
+    if size and not _has_size(hits, size):
+        want, base = size
+        lines.append(f"NOTE: there is no single {want:,} {base} bottle. To bill this amount, pass it to "
+                     f"Calculate Bill as text, e.g. '{query.strip()}'. It builds the amount from the bottles above.")
     return "\n".join(lines)
 
 def calculate_bill(items):
@@ -157,9 +243,9 @@ def calculate_bill(items):
 
 W = 52
 def save_receipt(items, customer_name="Walk-in Customer"):
-    lines, total, problems = _compute_bill(items)
+    lines, total, problems, notes = _compute_bill(items)
     if problems or not lines:
-        return "RECEIPT NOT SAVED. Fix these first:\n" + _format_bill(lines, total, problems)
+        return "RECEIPT NOT SAVED. Fix these first:\n" + _format_bill(lines, total, problems, notes)
     customer_name = (customer_name or "Walk-in Customer").strip()[:40]
     os.makedirs(RECEIPT_DIR, exist_ok=True)
     now = datetime.now()
@@ -241,7 +327,10 @@ BACKSTORY = (
     "for the items that exist, even if some items were NOT FOUND or OUT OF STOCK. "
     "Never multiply or add numbers yourself.\n"
     "3. If a tool returns NOT FOUND, OUT OF STOCK or PROBLEM, tell the customer clearly and do not guess.\n"
-    "4. If a name matches several products or sizes, show the options and ask which one they want.\n"
+    "4. If a name matches several different products, show the options and ask which one they want. "
+    "If the customer asks for an amount that is not a bottle size (for example 2 litre), do NOT ask: pass "
+    "that amount as text to Calculate Bill (for example 'coconut oil 2 litre'); it builds it from real "
+    "bottles. Then tell the customer which bottles were used.\n"
     "5. Use Save Receipt only when the customer asks for a receipt or to confirm an order.\n"
     "6. Use Compare Sizes when the customer asks which size is cheaper or better value.\n"
     "7. Use Read Shop Policy for price validity, grinding, contact, location, delivery, returns or payment. "
@@ -250,7 +339,8 @@ BACKSTORY = (
     "prices can be outdated or for a different size, and share the source link.\n"
     "9. If delivery applies, show the item total and the delivery charge as separate lines; "
     "do not add them together yourself.\n"
-    "10. Reply in the customer's language (English or Roman Urdu), short and clear.\n"
+    "10. Reply in the same language as the customer: English, or Roman Urdu in Latin letters. "
+    "Never use Urdu or Arabic script. Keep it short and clear.\n"
     "11. For questions unrelated to the shop, politely say you can only help with NFOS products and orders."
 )
 
@@ -273,8 +363,9 @@ def build_agent(log, state):
     @tool("Calculate Bill")
     def tool_calculate_bill(items: str) -> str:
         """Calculate the exact bill in Python. items = comma-separated product_ids with quantities,
-        e.g. 'COCONUT-OIL-250-ML x2, CASTOR-OIL-250-ML x1'. Always use this for any total; never add or
-        multiply numbers yourself. It reports PROBLEM lines for unknown, unclear, out-of-stock or invalid items."""
+        e.g. 'COCONUT-OIL-250-ML x2, CASTOR-OIL-250-ML x1'. For an amount with no single bottle, write the
+        amount as text, e.g. 'coconut oil 2 litre'; the tool builds it from real bottles. Always use this
+        for any total; never add or multiply numbers yourself. It reports NOTE and PROBLEM lines."""
         return _log("Calculate Bill", items, calculate_bill(items))
 
     @tool("Save Receipt")
