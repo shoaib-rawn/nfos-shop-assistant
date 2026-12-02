@@ -1,30 +1,71 @@
-import streamlit as st
-import os
-import re
-import pandas as pd
-import json
-import difflib
+# NFOS Smart Shop Assistant - Streamlit app (one CrewAI agent with 6 tools)
+
+# 1) sqlite fix for CrewAI on Streamlit Cloud (same trick as in PyBuddy)
+try:
+    __import__("pysqlite3")
+    import sys
+    sys.modules["sqlite3"] = sys.modules.pop("pysqlite3")
+except ImportError:
+    pass
+
+import os, re, json, time, difflib
 from datetime import datetime
+
+import pandas as pd
+import streamlit as st
+
+st.set_page_config(page_title="NFOS Smart Shop Assistant", page_icon="🛒", layout="wide")
+
+# 2) Keys from Streamlit secrets, set before the CrewAI tools are created
+try:
+    for _key in ("GROQ_API_KEY", "SERPER_API_KEY"):
+        if _key in st.secrets:
+            os.environ[_key] = st.secrets[_key]
+except Exception:
+    pass                                    # no secrets file (local run): use environment variables
+os.environ.pop("OPENAI_API_KEY", None)
+os.environ.setdefault("OTEL_SDK_DISABLED", "true")
+
 from crewai import Agent, Task, Crew, Process, LLM
 from crewai.tools import tool
 from crewai_tools import FileReadTool, SerperDevTool
 
-# Configure page config
-st.set_page_config(page_title="NFOS Smart Assistant", layout="wide")
-st.title("☘️ NFOS Smart Shop Assistant")
-
-# Load Data
-df = pd.read_csv("rate_list.csv")
-df["base_qty"] = pd.to_numeric(df["base_qty"], errors="coerce")
-SEARCH_TEXT = (df["product_id"] + " " + df["name"] + " " + df["aliases"]).str.lower()
-POLICY_FILE = "shop_policy.txt"
+MODEL = "groq/openai/gpt-oss-120b"
+RATE_LIST_FILE, POLICY_FILE, ISSUES_FILE = "rate_list.csv", "shop_policy.txt", "data_issues.txt"
+RECEIPT_DIR = "receipts"
+MAX_QTY, SEARCH_LIMIT = 50, 2
+MAX_QUESTIONS, MAX_CHARS = 10, 300
 STOP_WORDS = {"oil", "tel", "ml", "the", "and", "for", "ka", "ki", "ke"}
+EXAMPLES = [
+    "Nariyal tel 250ml ka rate kya hai? Aur kya herbal shampoo available hai?",
+    "Mujhe 2 coconut oil 250ml aur 1 castor oil 250ml chahiye. Mera naam Ali hai. Total batao aur receipt bana do.",
+    "Sesame oil ka kaunsa size sab se sasta parta hai? Bari bottle lun ya chhoti?",
+    "Is your Coconut Oil 250ml cheaper than other shops online?",
+    "Mujhe 3 sesame oil 250ml aur 1 herbal shampoo chahiye, delivery shehar se bahar hogi. Total kitna banega?",
+]
 
-# Core Search & Logic Helpers
+# 3) Data: the rate list parsed once from the shop's PDF in the Colab notebook
+@st.cache_data
+def load_rate_list():
+    data = pd.read_csv(RATE_LIST_FILE)
+    data["aliases"] = data["aliases"].fillna("")
+    data["size"] = data["size"].fillna("")
+    data["in_stock"] = data["in_stock"].astype(bool)
+    data["price_pkr"] = data["price_pkr"].astype("Int64")
+    data["base_qty"] = pd.to_numeric(data["base_qty"], errors="coerce")
+    return data
+
+df = load_rate_list()
+SEARCH_TEXT = (df["product_id"] + " " + df["name"] + " " + df["aliases"]).str.lower()
+QUERY_SIZE = re.compile(r"(\d+)\s*(ml|ltr|litre|liter|l|kg|g)\b", re.I)
+UNIT_TO_BASE = {"ml": (1, "ml"), "l": (1000, "ml"), "ltr": (1000, "ml"), "litre": (1000, "ml"),
+                "liter": (1000, "ml"), "g": (1, "g"), "kg": (1000, "g")}
+
+# 4) Plain Python tool logic (same as the notebook)
 def _label(r):
     return f"{r['name']} {r['size']}".strip()
 
-def _find_rows(query: str) -> pd.DataFrame:
+def _find_rows(query):
     q = query.strip().lower()
     if not q:
         return df.iloc[0:0]
@@ -40,12 +81,10 @@ def _find_rows(query: str) -> pd.DataFrame:
     return hits
 
 def _narrow_by_size(hits, query):
-    m = re.search(r"(\d+)\s*(ml|ltr|litre|liter|l|kg|g)\b", query, re.I)
+    m = QUERY_SIZE.search(query)
     if not m or hits.empty:
         return hits
-    unit_to_base = {"ml": (1, "ml"), "l": (1000, "ml"), "ltr": (1000, "ml"), "litre": (1000, "ml"),
-                    "liter": (1000, "ml"), "g": (1, "g"), "kg": (1000, "g")}
-    factor, base = unit_to_base[m.group(2).lower()]
+    factor, base = UNIT_TO_BASE[m.group(2).lower()]
     want = int(m.group(1)) * factor
     same = hits[(hits["base_qty"] == want) & (hits["base_unit"] == base)]
     return same if not same.empty else hits
@@ -53,11 +92,12 @@ def _narrow_by_size(hits, query):
 def _search(query):
     return _narrow_by_size(_find_rows(query), query)
 
-def _parse_items(items: str):
+def _parse_items(items):
     parsed = []
     for part in items.split(","):
         part = part.strip()
-        if not part: continue
+        if not part:
+            continue
         m = re.match(r"^(.*?)\s*[xX×*]\s*(\d+)$", part)
         if m:
             parsed.append((m.group(1).strip(), int(m.group(2))))
@@ -69,11 +109,11 @@ def _parse_items(items: str):
         parsed.append((part, 1))
     return parsed
 
-def _compute_bill(items: str):
+def _compute_bill(items):
     lines, problems, total = [], [], 0
     for text, qty in _parse_items(items):
-        if not 1 <= qty <= 50:
-            problems.append(f"'{text}': quantity {qty} must be between 1 and 50")
+        if not 1 <= qty <= MAX_QTY:
+            problems.append(f"'{text}': quantity {qty} must be between 1 and {MAX_QTY}")
             continue
         exact = df[df["product_id"].str.upper() == text.upper()]
         rows = exact if not exact.empty else _search(text)
@@ -100,12 +140,310 @@ def _format_bill(lines, total, problems):
     out += [f"PROBLEM: {p}" for p in problems]
     return "\n".join(out)
 
-# Streamlit App UI
-st.write("Chat with the Smart Assistant to query products, request size comparisons, and build custom shop bills.")
-query_input = st.text_input("Ask a question:", "")
-if st.button("Submit Query"):
-    if query_input:
-        st.info(f"Processing query: {query_input}")
-        # Tool executions & answers would process here using agent execution...
-        st.write("Product Search Results for your reference:")
-        st.dataframe(_search(query_input))
+def lookup_product(query):
+    hits = _search(query)
+    if hits.empty:
+        return f"NOT FOUND: '{query}' is not in the NFOS rate list."
+    lines = []
+    for _, r in hits.head(8).iterrows():
+        price = f"Rs {int(r['price_pkr']):,}" if r["in_stock"] and pd.notna(r["price_pkr"]) else "OUT OF STOCK"
+        lines.append(f"{r['product_id']} | {_label(r)} | {price}")
+    if len(hits) > 8:
+        lines.append(f"(showing 8 of {len(hits)}; add the size to narrow it, e.g. '250ml')")
+    return "\n".join(lines)
+
+def calculate_bill(items):
+    return _format_bill(*_compute_bill(items))
+
+W = 52
+def save_receipt(items, customer_name="Walk-in Customer"):
+    lines, total, problems = _compute_bill(items)
+    if problems or not lines:
+        return "RECEIPT NOT SAVED. Fix these first:\n" + _format_bill(lines, total, problems)
+    customer_name = (customer_name or "Walk-in Customer").strip()[:40]
+    os.makedirs(RECEIPT_DIR, exist_ok=True)
+    now = datetime.now()
+    receipt_no = now.strftime("R-%Y%m%d-%H%M%S")
+    rows = [f"{label[:30]:<30}{qty:>4}{price:>8,}{amount:>10,}" for _, label, qty, price, amount in lines]
+    text = "\n".join([
+        "=" * W,
+        "NATURE'S FRESH ORGANIC STORE".center(W),
+        "CASH RECEIPT".center(W),
+        f"Receipt: {receipt_no}",
+        f"Date: {now:%d-%m-%Y %H:%M}",
+        f"Customer: {customer_name}",
+        "-" * W,
+        f"{'Item':<30}{'Qty':>4}{'Rate':>8}{'Amount':>10}",
+        *rows,
+        "-" * W,
+        f"{'TOTAL (Rs)':<42}{total:>10,}",
+        "Prices as per the NFOS rate list (December 2026).",
+        "Delivery charges, if any, are added as per shop policy.",
+        "Phone 0334-5685190 | www.naturesfreshpk.com",
+        "=" * W,
+    ])
+    path = os.path.join(RECEIPT_DIR, f"{receipt_no}.txt")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    return f"Receipt saved to {path}\n{text}"
+
+_file_reader = FileReadTool()
+def read_shop_policy():
+    try:
+        return _file_reader.run(file_path=POLICY_FILE)
+    except Exception as e:
+        return f"ERROR reading policy file: {e}"
+
+_web_search = SerperDevTool(n_results=4)
+def search_market_price(query, state):
+    if state["count"] >= SEARCH_LIMIT:
+        return f"SEARCH LIMIT REACHED ({SEARCH_LIMIT} per request). Answer with what you already found."
+    state["count"] += 1
+    raw = _web_search.run(search_query=query)
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return "Web results:\n" + raw[:1500]
+    results = raw.get("organic", [])[:4] if isinstance(raw, dict) else []
+    if not results:
+        return f"No web results for '{query}'."
+    lines = [f"- {r.get('title', '')}\n  {r.get('link', '').split('?')[0]}\n  {r.get('snippet', '')}"
+             for r in results]
+    return "Web results (snippets can be old; prices may have changed):\n" + "\n".join(lines)
+
+def compare_sizes(product):
+    hits = _find_rows(product)
+    hits = hits[hits["in_stock"] & hits["base_qty"].notna() & hits["price_pkr"].notna()]
+    if hits.empty:
+        return f"NOT FOUND: no sizes with prices for '{product}' in the NFOS rate list."
+    out = []
+    for name, group in list(hits.groupby("name", sort=False))[:3]:
+        g = group.assign(per100=group["price_pkr"].astype(float) / group["base_qty"] * 100)
+        g = g.sort_values("per100", kind="stable")
+        unit, best = g["base_unit"].iloc[0], g["per100"].min()
+        out.append(f"{name}:")
+        for r in g.itertuples():
+            tag = "  <- BEST VALUE" if abs(r.per100 - best) < 0.01 else ""
+            out.append(f"  {r.product_id} | {r.size or r.name} | Rs {int(r.price_pkr):,} | "
+                       f"Rs {r.per100:,.0f} per 100 {unit}{tag}")
+        n_best = int((abs(g["per100"] - best) < 0.01).sum())
+        if n_best > 1:
+            out.append(f"  Note: {n_best} sizes cost the same per 100 {unit}; a bigger bottle is NOT cheaper per {unit}.")
+    return "\n".join(out)
+
+# 5) Agent: built fresh for every question, with its own tool log (users never share state)
+BACKSTORY = (
+    "You are a careful shop assistant at Nature's Fresh Organic Store (NFOS) in Islamabad, a shop of "
+    "cold-pressed oils, herbs, spices, dry fruits and kitchen items. You follow these rules strictly:\n"
+    "1. Never invent a product, price or total. Every number you write must come from a tool result.\n"
+    "2. For any bill: first use Lookup Product to get each product_id, then ALWAYS use Calculate Bill "
+    "for the items that exist, even if some items were NOT FOUND or OUT OF STOCK. "
+    "Never multiply or add numbers yourself.\n"
+    "3. If a tool returns NOT FOUND, OUT OF STOCK or PROBLEM, tell the customer clearly and do not guess.\n"
+    "4. If a name matches several products or sizes, show the options and ask which one they want.\n"
+    "5. Use Save Receipt only when the customer asks for a receipt or to confirm an order.\n"
+    "6. Use Compare Sizes when the customer asks which size is cheaper or better value.\n"
+    "7. Use Read Shop Policy for price validity, grinding, contact, location, delivery, returns or payment. "
+    "If a policy line says SAMPLE, tell the customer to confirm it with the shop.\n"
+    "8. Use Search Market Price only when the customer asks to compare with other shops; say that web "
+    "prices can be outdated or for a different size, and share the source link.\n"
+    "9. If delivery applies, show the item total and the delivery charge as separate lines; "
+    "do not add them together yourself.\n"
+    "10. Reply in the customer's language (English or Roman Urdu), short and clear.\n"
+    "11. For questions unrelated to the shop, politely say you can only help with NFOS products and orders."
+)
+
+def build_agent(log, state):
+    def _log(name, args, result):
+        log.append({"tool": name, "input": args, "output": result})
+        return result
+
+    @tool("Lookup Product")
+    def tool_lookup_product(query: str) -> str:
+        """Look up products in the NFOS rate list (built from the shop's PDF) by English name, Urdu name
+        or product_id. Include the size if the customer gave one, e.g. 'coconut oil 250ml'.
+        Returns 'product_id | name size | price' or OUT OF STOCK. Use it for price or availability
+        questions and to get the exact product_id before billing. The only argument is 'query'."""
+        result = lookup_product(query)
+        if result.startswith("NOT FOUND"):
+            result += " Do not search again with another spelling; tell the customer it is not available."
+        return _log("Lookup Product", query, result)
+
+    @tool("Calculate Bill")
+    def tool_calculate_bill(items: str) -> str:
+        """Calculate the exact bill in Python. items = comma-separated product_ids with quantities,
+        e.g. 'COCONUT-OIL-250-ML x2, CASTOR-OIL-250-ML x1'. Always use this for any total; never add or
+        multiply numbers yourself. It reports PROBLEM lines for unknown, unclear, out-of-stock or invalid items."""
+        return _log("Calculate Bill", items, calculate_bill(items))
+
+    @tool("Save Receipt")
+    def tool_save_receipt(items: str, customer_name: str = "Walk-in Customer") -> str:
+        """Save a receipt file for an order. Use ONLY when the customer asks for a receipt or to place
+        or confirm an order. items uses the same format as Calculate Bill. Returns the file path
+        and the receipt text."""
+        return _log("Save Receipt", f"{items} | {customer_name}", save_receipt(items, customer_name))
+
+    @tool("Read Shop Policy")
+    def tool_read_shop_policy(topic: str = "all") -> str:
+        """Read the shop policy file: price validity, grinding charges, contact, location, delivery,
+        returns and payment. Use it for any of these questions. The only argument is 'topic':
+        'prices', 'grinding', 'contact', 'location', 'delivery', 'returns', 'payment' or 'all'."""
+        text = read_shop_policy()
+        topic = (topic or "all").strip().lower()
+        if topic != "all":
+            lines = [line for line in text.splitlines() if topic in line.lower()]
+            if lines:
+                text = "\n".join(lines)
+        return _log("Read Shop Policy", topic, text)
+
+    @tool("Search Market Price")
+    def tool_search_market_price(query: str) -> str:
+        """Search Google for current market prices of a product in Pakistan (max 2 searches per request).
+        Use ONLY when the customer asks to compare our price with the market or other shops.
+        The only argument is 'query', e.g. 'coconut oil 250ml price Pakistan'."""
+        return _log("Search Market Price", query, search_market_price(query, state))
+
+    @tool("Compare Sizes")
+    def tool_compare_sizes(product: str) -> str:
+        """Compare all sizes of one product by price per 100 ml or 100 g (calculated in Python) and mark
+        the BEST VALUE size. Use it when the customer asks which size is cheaper or better value, or
+        whether to buy a big bottle or small ones. The only argument is 'product', e.g. 'sesame oil'."""
+        return _log("Compare Sizes", product, compare_sizes(product))
+
+    return Agent(
+        role="NFOS Smart Shop Assistant",
+        goal=("Help customers with prices, stock, exact bills, receipts, size comparisons, shop policy "
+              "and market price comparisons, using the right tools and never guessing."),
+        backstory=BACKSTORY,
+        tools=[tool_lookup_product, tool_calculate_bill, tool_save_receipt,
+               tool_read_shop_policy, tool_search_market_price, tool_compare_sizes],
+        llm=LLM(model=MODEL, temperature=0.2),
+        max_iter=8, max_rpm=2, allow_delegation=False, memory=False, verbose=False,
+    )
+
+AMOUNT = re.compile(r"(?:Rs\.?|PKR)\s*(\d[\d,]*)|(\d[\d,]*)\s*(?:rupees|PKR)", re.IGNORECASE)
+
+def make_number_guardrail(log):
+    """Code guarantee: every rupee amount in the answer must come from a tool result."""
+    def check(output):
+        tool_text = " ".join(c["output"] for c in log)
+        allowed = {n.replace(",", "") for n in re.findall(r"\d[\d,]*", tool_text)}
+        found = {a.replace(",", "") for pair in AMOUNT.findall(output.raw) for a in pair if a}
+        missing = sorted(found - allowed)
+        if missing:
+            return (False, f"These amounts are not in any tool result: {', '.join(missing)}. "
+                           "Use Calculate Bill for every total (even if some items were NOT FOUND), "
+                           "do not add delivery yourself, and copy numbers exactly.")
+        return (True, output.raw)
+    return check
+
+def _retry_wait(e):
+    text = f"{type(e).__name__} {e}".lower()
+    if "ratelimit" in text or "rate limit" in text or "rate_limit" in text:
+        return 60
+    if "tool_use_failed" in text or "tool call validation failed" in text:
+        return 10
+    return None
+
+def ask(request, attempts=3):
+    """Run one customer request. Returns (answer, tool_log)."""
+    for attempt in range(1, attempts + 1):
+        log, state = [], {"count": 0}
+        agent = build_agent(log, state)
+        task = Task(
+            description=(f"Customer request: {request}\n\n"
+                         "Decide which tools you need, use them, and then reply to the customer."),
+            expected_output=("A short, clear reply in the customer's language. For a bill, list each item line "
+                             "exactly as Calculate Bill returned it, then the total. Every price and total is "
+                             "copied exactly from a tool result. Mention any problems, and include the "
+                             "receipt file path if a receipt was saved."),
+            agent=agent,
+            guardrail=make_number_guardrail(log),
+            guardrail_max_retries=2,
+        )
+        crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)
+        try:
+            return crew.kickoff().raw, log
+        except Exception as e:
+            wait = _retry_wait(e)
+            if attempt < attempts and wait:
+                time.sleep(wait)
+                continue
+            raise
+
+# 6) User interface
+with st.sidebar:
+    st.header("NFOS Smart Shop Assistant")
+    st.caption("One AI agent with 6 tools. Prices come from the shop's December 2026 rate list; "
+               "every total is calculated in Python, never by the AI.")
+    st.subheader("Try an example")
+    for i, ex in enumerate(EXAMPLES):
+        if st.button(ex, key=f"ex{i}"):
+            st.session_state.pending = ex
+    st.caption(f"Questions used: {st.session_state.get('questions_used', 0)} of {MAX_QUESTIONS} in this session")
+    with st.expander("Browse the rate list"):
+        f = st.text_input("Filter", placeholder="e.g. oil, badam, honey")
+        view = df if not f else df[SEARCH_TEXT.str.contains(f.strip().lower(), regex=False)]
+        st.dataframe(view[["product_id", "name", "size", "price_pkr", "in_stock"]], hide_index=True)
+    with st.expander("Data issues found in the PDF"):
+        st.text(open(ISSUES_FILE, encoding="utf-8").read() if os.path.exists(ISSUES_FILE) else "No issues file.")
+
+st.title("NFOS Smart Shop Assistant")
+st.caption("Ask about prices, stock, bills and receipts, bottle sizes, shop policy or market prices. "
+           "Each question is answered on its own.")
+
+missing = [k for k in ("GROQ_API_KEY", "SERPER_API_KEY") if not os.environ.get(k)]
+if missing:
+    st.error(f"Missing secrets: {', '.join(missing)}. Add them in the app's Settings -> Secrets.")
+    st.stop()
+
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+for m in st.session_state.messages:
+    with st.chat_message(m["role"]):
+        st.markdown(m["content"])
+        if m.get("tools"):
+            st.caption("Tools used: " + " -> ".join(m["tools"]))
+        if m.get("receipt"):
+            st.download_button("Download receipt", m["receipt"], file_name=m["receipt_name"],
+                               key="old-" + m["receipt_name"])
+
+question = st.chat_input("Ask the shop assistant...") or st.session_state.pop("pending", None)
+if question:
+    question = question.strip()[:MAX_CHARS]
+    if st.session_state.get("questions_used", 0) >= MAX_QUESTIONS:
+        st.warning("This session has used all its questions. Refresh the page to start again.")
+        st.stop()
+    st.session_state.questions_used = st.session_state.get("questions_used", 0) + 1
+    st.session_state.messages.append({"role": "user", "content": question})
+    with st.chat_message("user"):
+        st.markdown(question)
+
+    with st.chat_message("assistant"):
+        with st.status("The agent is choosing its tools...", expanded=False) as status:
+            try:
+                answer, log = ask(question)
+                status.update(label="Done", state="complete")
+            except Exception as e:
+                answer, log = (f"Sorry, something went wrong ({type(e).__name__}). "
+                               "Please try again in a minute."), []
+                status.update(label="Failed", state="error")
+        st.markdown(answer)
+        tools_used = [c["tool"] for c in log]
+        if tools_used:
+            st.caption("Tools used: " + " -> ".join(tools_used))
+            with st.expander("See every tool call"):
+                for c in log:
+                    st.markdown(f"**{c['tool']}**, input: `{c['input']}`")
+                    st.code(c["output"][:800])
+        receipt, receipt_name = None, None
+        for c in log:
+            if c["tool"] == "Save Receipt" and c["output"].startswith("Receipt saved to"):
+                first_line, _, receipt = c["output"].partition("\n")
+                receipt_name = os.path.basename(first_line.replace("Receipt saved to", "").strip())
+        if receipt:
+            st.download_button("Download receipt", receipt, file_name=receipt_name, key="new-" + receipt_name)
+    st.session_state.messages.append({"role": "assistant", "content": answer, "tools": tools_used,
+                                      "receipt": receipt, "receipt_name": receipt_name})
