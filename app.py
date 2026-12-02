@@ -10,6 +10,7 @@ except ImportError:
 
 import os, re, json, time, difflib
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from io import BytesIO
 
 import pandas as pd
@@ -251,7 +252,7 @@ def save_receipt(items, customer_name="Walk-in Customer"):
         return "RECEIPT NOT SAVED. Fix these first:\n" + _format_bill(lines, total, problems, notes)
     customer_name = (customer_name or "Walk-in Customer").strip()[:40]
     os.makedirs(RECEIPT_DIR, exist_ok=True)
-    now = datetime.now()
+    now = datetime.now(ZoneInfo("Asia/Karachi"))       # Pakistan time, not the server's UTC
     receipt_no = now.strftime("R-%Y%m%d-%H%M%S")
     rows = [f"{label[:30]:<30}{qty:>4}{price:>8,}{amount:>10,}" for _, label, qty, price, amount in lines]
     text = "\n".join([
@@ -259,7 +260,7 @@ def save_receipt(items, customer_name="Walk-in Customer"):
         "NATURE'S FRESH ORGANIC STORE".center(W),
         "CASH RECEIPT".center(W),
         f"Receipt: {receipt_no}",
-        f"Date: {now:%d-%m-%Y %H:%M}",
+        f"Date: {now:%d-%m-%Y %I:%M %p} (Pakistan time)",
         f"Customer: {customer_name}",
         "-" * W,
         f"{'Item':<30}{'Qty':>4}{'Rate':>8}{'Amount':>10}",
